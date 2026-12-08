@@ -65,8 +65,10 @@ export const SCHEMA = [
   { key: "vibration_strength", tab: "Alerts", type: "number", label: "Vibration strength", min: 0.2, max: 1, step: 0.1, unit: "", default: 0.8 },
 
   // --- Controls --------------------------------------------------------------
+  { key: "help_on_enter", tab: "Controls", type: "toggle", label: "Show controls on entering",
+    hint: "The help card opens as you enter mixed reality and closes once you start driving.", default: true },
   { key: "speed_limit", tab: "Controls", type: "number", label: "Speed limit",
-    hint: "Can only lower the robot's own limit.", min: 10, max: 100, step: 10, unit: "%", default: 100 },
+    hint: "Can only lower the robot's own limit. Turning slows down with it. Quick buttons on the Drive page.", min: 10, max: 100, step: 10, unit: "%", default: 100 },
   { key: "stick_deadzone", tab: "Controls", type: "number", label: "Stick dead zone",
     hint: "Ignore tiny stick wobble near the centre.", min: 0, max: 0.3, step: 0.02, unit: "", default: 0.12 },
   { key: "stick_curve", tab: "Controls", type: "number", label: "Stick response curve",

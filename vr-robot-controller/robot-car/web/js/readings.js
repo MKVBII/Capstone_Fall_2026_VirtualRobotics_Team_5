@@ -80,7 +80,8 @@ export function direction(position) {
 
 /**
  * What the alert banner should say right now, if anything.
- * Most urgent first: connection lost, edge, stop, sensor not answering, slow.
+ * Most urgent first: connection lost, spotter stop, edge, stop, sensor not
+ * answering, slow.
  *
  * @param {object} p
  * @param {object|null} p.robot     the robot message (sensor list)
@@ -88,11 +89,17 @@ export function direction(position) {
  * @param {boolean} p.fresh         readings arrived in the last second
  * @param {boolean} p.linkLost      the link was open and has dropped
  * @param {string}  p.units         "in" or "cm"
- * @returns {{level: "none"|"warn"|"danger"|"off", text: string, sensor: string|null}}
+ * @returns {{level: "none"|"warn"|"danger"|"off", text: string, sensor: string|null, id?: string}}
+ *   id: "hold" / "hold-center" for the spotter stop (drive.js beeps on it)
  */
 export function alertFor({ robot, readings, fresh, linkLost, units }) {
   if (linkLost) return { level: "danger", text: "Connection lost: robot stopped", sensor: null };
   if (!readings || !fresh || !robot) return { level: "none", text: "", sensor: null };
+  // Spotter stop (drive_server.py "hold"): the car won't move until released.
+  if (readings.hold === "spotter")
+    return { level: "danger", id: "hold", sensor: null, text: "Stopped by the spotter" };
+  if (readings.hold === "center")
+    return { level: "warn", id: "hold-center", sensor: null, text: "Let go of both sticks to drive again" };
   const sensors = robot.sensors || [];
   const info = (id) => sensors.find(s => s.id === id) || { id, name: id, position: "rear" };
   const r = readings.sensors || {};
@@ -119,7 +126,8 @@ export function alertFor({ robot, readings, fresh, linkLost, units }) {
   for (const s of sensors) {
     const v = r[s.id];
     if (v && v.state === "slow") {
-      const pct = Math.round((readings.reverse_limit ?? 1) * 100);
+      const lim = readings.limits ? readings.limits[dirOf(s) === "forward" ? "front" : "back"] : readings.reverse_limit;
+      const pct = Math.round((lim ?? 1) * 100);
       return { level: "warn", sensor: s.id,
                text: `Slow: ${showDistance(v.cm, units)} ${where(s.position)}, ${dirOf(s)} ${pct}%` };
     }
@@ -149,7 +157,9 @@ export function cardCatalog(robot) {
 
 /** The default card list: [{id, on}], in order. */
 export function defaultCards(robot) {
-  const on = new Set(["video", "link", "wifi", "pi_temp", "power", "wheels", "camera", "headlook"]);
+  const on = new Set(["video", "link", "wifi", "pi_temp", "power", "wheels", "camera", "headlook",
+                      "battery", "speed", "altitude", "heading"]);
+  // ^ Cards with no reading (e.g. altitude on the car) are left out automatically.
   return cardCatalog(robot).map(([id]) => ({ id, on: on.has(id) || id.startsWith("sensor:") }));
 }
 
@@ -184,10 +194,12 @@ export function cardsFor({ cardList, link, local }) {
           st.power_ok === false ? "danger" : st.power_warned ? "warn" : "ok");
     else if (id === "cpu" && st && st.cpu_load_pct != null) add(id, "Pi load", st.cpu_load_pct + "%", lvl(st.cpu_load_pct, 80, 100));
     else if (id === "battery" && st && st.battery_v != null) add(id, "Battery", st.battery_v.toFixed(2) + " V");
+    else if (id === "battery" && st && st.battery_pct != null)
+      add(id, "Battery", Math.round(st.battery_pct) + "%", lvl(100 - st.battery_pct, 75, 90));
     else if (id === "speed" && st && st.speed_mps != null) add(id, "Speed", st.speed_mps.toFixed(2) + " m/s");
     else if (id === "altitude" && st && st.altitude_m != null) add(id, "Altitude", st.altitude_m.toFixed(1) + " m");
     else if (id === "heading" && st && st.heading_deg != null) add(id, "Heading", Math.round(st.heading_deg) + "°");
-    else if (id === "wheels" && rd) add(id, "Wheels", rd.left_pct + " / " + rd.right_pct + "%");
+    else if (id === "wheels" && rd && rd.left_pct != null) add(id, "Wheels", rd.left_pct + " / " + rd.right_pct + "%");
     else if (id === "camera") {
       const pan = Math.round(local.pan || 0);
       add(id, "Camera", pan === 0 ? "ahead" : Math.abs(pan) + "° " + (pan > 0 ? "R" : "L"));
@@ -201,11 +213,23 @@ export function cardsFor({ cardList, link, local }) {
   return out;
 }
 
-/** "Reverse OK" / "Reverse 40%" / "Reverse BLOCKED", for the gauge label. */
+/**
+ * How much motion is allowed, for the gauge: "OK" / "40%" / "BLOCKED".
+ * From readings.limits ({"back": 0..1} or {"front": ..}, robot_server.py) or
+ * the car's reverse_limit (drive_server.py). A robot with neither gets
+ * {none: true}: no gauge.
+ * @returns {{text, level, value, label, short, none?}}
+ */
 export function limitText(readings, fresh) {
-  if (!readings || !fresh) return { text: "?", level: "off", value: 0 };
-  const lim = readings.reverse_limit;
-  return { value: lim, level: lim === 0 ? "danger" : lim < 1 ? "warn" : "ok",
+  const lims = readings && readings.limits;
+  const key = lims ? ("back" in lims ? "back" : "front" in lims ? "front" : null)
+                   : readings && readings.reverse_limit != null ? "back" : null;
+  if (readings && !key) return { none: true, text: "", level: "off", value: 0, label: "", short: "" };
+  const label = key === "front" ? "Forward allowed" : "Reverse allowed";
+  const short = key === "front" ? "Forward" : "Reverse";
+  if (!readings || !fresh) return { text: "?", level: "off", value: 0, label, short };
+  const lim = lims ? lims[key] : readings.reverse_limit;
+  return { value: lim, level: lim === 0 ? "danger" : lim < 1 ? "warn" : "ok", label, short,
            text: lim === 0 ? "BLOCKED" : lim < 1 ? Math.round(lim * 100) + "%" : "OK" };
 }
 
@@ -229,7 +253,7 @@ export function checklistFor(link, local, units) {
               fix: !local.videoLive ? "Run python3 camera_server.py on the Pi" : "Video is slow: move closer to the router, or lower FRAMES_PER_SECOND" });
   rows.push({ label: "Drive link", value: !link.open ? "off" : link.linkMs == null ? "connected" : link.linkMs + " ms",
               level: !link.open ? "danger" : link.linkMs != null && link.linkMs >= 150 ? "warn" : "ok",
-              fix: !link.open ? "Run python3 drive_server.py on the Pi (from ~/robot-car)" : "The link is slow: move closer to the router" });
+              fix: !link.open ? "Run python3 drive_server.py (or robot_server.py) on the Pi, from ~/robot-car" : "The link is slow: move closer to the router" });
   for (const s of (link.robot && link.robot.sensors) || []) {
     const v = rd && rd.sensors ? rd.sensors[s.id] : null;
     const state = v ? v.state : null;

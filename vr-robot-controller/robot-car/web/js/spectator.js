@@ -11,6 +11,10 @@
   the whole layout to fit the window, so nothing is ever cut off.
 
   With no driver in the headset, it shows the default layout from Settings.
+
+  The bar along the bottom (spectator-live.js) shows the driver's
+  controllers live, a plain-English line about what the car is doing, and
+  the spotter's Stop button.
 */
 
 import { DriveLink, loadConfig } from "./link.js";
@@ -19,11 +23,14 @@ import { palette, alertFor, cardsFor, limitText } from "./readings.js";
 import { drawDashboard, drawBanner, drawStrip, bigReading, levelColor } from "./hud.js";
 import { drawQuickBar, drawHelpCard, drawSettingsPanel } from "./panels.js";
 import { resolveShortcuts } from "./controls.js";
+import { setupLive, updateLive, drawHands } from "./spectator-live.js";
 
 const CONFIG = await loadConfig();
 let settings = await loadSettings();
 applyScheme(settings);
-const link = new DriveLink({ role: "viewer", port: CONFIG.drive_port, viewerPort: CONFIG.viewer_port });
+const link = new DriveLink({ role: "viewer", port: CONFIG.drive_port, viewerPort: CONFIG.viewer_port,
+  onMessage: (m) => { if (m.type === "ui") drawHands(currentUi(), settings); } });
+setupLive(link);
 const $ = (id) => document.getElementById(id);
 const img = document.querySelector("#screen img");
 const TEXT_SCALE = { small: 0.85, normal: 1, large: 1.2 };
@@ -147,7 +154,7 @@ function draw() {
   } else if (ui.info_mode === 2) {
     const items = [];
     if (big) items.push({ label: big.label[0] + big.label.slice(1).toLowerCase(), value: big.text, level: big.level });
-    items.push({ label: "Reverse", value: limit.text, level: limit.level });
+    if (!limit.none) items.push({ label: limit.short, value: limit.text, level: limit.level });
     items.push(...cards.filter(c => ["video", "link", "power"].includes(c.id)));
     drawStrip($("strip").getContext("2d"), items, pal, ts);
   }
@@ -169,6 +176,8 @@ function draw() {
     drawSettingsPanel($("settings").getContext("2d"), { tab: ui.settings_tab || "Display", page: ui.settings_page || 0,
       settings, robot: link.robot, shortcuts: resolveShortcuts(link.robot, settings.shortcuts) }, pal, null);
   }
+
+  updateLive(ui, alert, settings);
 
   // Header: robot name and what the driver is doing.
   $("robot-name").textContent = link.robot ? link.robot.name : "Connecting...";

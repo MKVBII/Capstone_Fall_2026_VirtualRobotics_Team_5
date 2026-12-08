@@ -15,6 +15,8 @@ Uses:      hardware/rear_sensor.py   the two rear ultrasonic sensors
            hardware/pi_status.py     Pi temperature, load, Wi-Fi, power
 
 PANIC: Ctrl+C (the motors stop on the way out), or take the headset off.
+       Started on boot (autostart/install.sh)? `sudo systemctl stop robot-drive`
+       does the same, and so does the spectator page's Stop button.
 
 =============================================================================
 WHAT IT DOES
@@ -44,6 +46,13 @@ SAFETY: if no message arrives for 0.3 s (Wi-Fi drop, headset off, browser
 crash), the motors stop. They also stop when the headset disconnects and
 when this program exits.
 
+SPOTTER STOP: any page, including the view-only spectator page, can send
+{"type": "stop"}. The car stops at once and stays stopped, whatever the
+sticks say, until a page sends {"type": "resume"}. Even then it only drives
+again once the driver has let go of both sticks, so it can't lurch off.
+Stop and resume can't make the car move, so they're safe to allow from
+the view-only port.
+
 MESSAGES FROM THE PAGES (any page on the website can connect):
     {"type": "hello", "role": "driver" | "viewer"}
                               sent first. A "viewer" (start screen, spectator
@@ -54,11 +63,15 @@ MESSAGES FROM THE PAGES (any page on the website can connect):
     {"type": "ping", "t"}     answered with {"type": "pong", "t"}, so the
                               page can show the control-link delay
     {"type": "log", "on": true | false}   start / stop the session log
+    {"type": "stop"}          spotter stop: hold the car stopped (any page)
+    {"type": "resume"}        release the spotter stop (any page)
 
 MESSAGES BACK TO THE PAGES (on the same WebSocket):
     {"type": "robot", ...}    once, on connecting: the robot's name, its
                               controls and its sensor list (see robot_info)
-    {"type": "readings", ...} rear sensors + wheel power, 10x a second
+    {"type": "readings", ...} rear sensors + wheel power + "hold" (null,
+                              "spotter" or "center": waiting for the
+                              driver to let go of the sticks), 10x a second
     {"type": "status", ...}   Pi health, camera angle, session log, once a second
     {"type": "pong", "t"}     reply to a ping
 
@@ -71,6 +84,7 @@ import asyncio
 import csv
 import json
 import os
+import signal
 import ssl
 import sys
 import time
@@ -366,6 +380,9 @@ last_wheels = (0.0, 0.0)  # what the wheels were last told, for the info panel
 last_sticks = {}          # the last stick message from a driver, for the session log
 last_status = {}          # the last status message, for the session log
 last_message_time = 0.0   # when the last stick message arrived (time.monotonic)
+hold = None              # None, or "spotter" (stopped by a spotter) or "center"
+                          # (released, waiting for the driver to centre the sticks)
+CENTRED = 0.15            # sticks closer to the middle than this count as let go
 NO_DRIVER_UI = {"type": "ui", "driver": False}
 last_ui = NO_DRIVER_UI    # what the headset is showing, relayed to the spectator view
 
@@ -374,7 +391,7 @@ last_ui = NO_DRIVER_UI    # what the headset is showing, relayed to the spectato
 UI_KEYS = {"in_mr": bool, "head_look": bool, "info_mode": int, "settings_open": bool,
            "help_open": bool, "settings_tab": str, "settings_page": int, "card_page": int,
            "video_fps": (int, float), "video_live": bool, "link_ms": (int, float, type(None)),
-           "pan": (int, float), "pressed": list, "sticks": dict}
+           "pan": (int, float), "pressed": list, "sticks": dict, "speed_limit": (int, float)}
 
 
 def clean_ui(data):
@@ -406,7 +423,7 @@ class SessionLog:
     FIELDS = ["time_s", "lx", "ly", "rx", "ry", "pan", "left_pct", "right_pct",
               "state", "reverse_limit", "source", "rear_cm", "rear_state",
               "floor_reading_cm", "floor_baseline_cm", "floor_state",
-              "cpu_temp_c", "cpu_load_pct", "wifi_dbm", "power_ok"]
+              "cpu_temp_c", "cpu_load_pct", "wifi_dbm", "power_ok", "hold"]
 
     def __init__(self):
         self.file = None          # the open CSV file, or None when off
@@ -452,7 +469,7 @@ class SessionLog:
             readings["cm"], readings["back_state"],
             readings["down_cm"], readings["floor_cm"], readings["down_state"],
             status.get("cpu_temp_c"), status.get("cpu_load_pct"),
-            status.get("wifi_dbm"), status.get("power_ok"),
+            status.get("wifi_dbm"), status.get("power_ok"), hold or "",
         ])
 
 
@@ -467,6 +484,26 @@ def robot_info():
     """
     return {"type": "robot", "name": ROBOT_NAME, "controls": CONTROLS,
             "shortcuts": DEFAULT_SHORTCUTS, "sensors": rear.describe()}
+
+
+def set_hold(new):
+    """Change the spotter-stop state and tell every page at once.
+
+    Args:
+        new: "spotter" (stop and stay stopped), "center" (released, but wait
+             for the sticks to be let go), or None (driving normally).
+    """
+    global hold, last_wheels
+    if new == hold:
+        return
+    hold = new
+    if hold == "spotter":
+        motors.stop()
+        last_wheels = (0.0, 0.0)
+    print({"spotter": "SPOTTER STOP: car held stopped",
+           "center": "spotter stop released: waiting for the sticks to be let go",
+           None: "driving again"}[hold])
+    websockets.broadcast(clients, json.dumps(readings_message()))
 
 
 async def handler(ws, view_only=False):
@@ -509,6 +546,13 @@ async def handler(ws, view_only=False):
             if kind == "log":
                 session_log.start() if data.get("on") else session_log.stop()
                 continue
+            if kind == "stop":                               # spotter stop: any page
+                set_hold("spotter")
+                continue
+            if kind == "resume":
+                if hold == "spotter":
+                    set_hold("center")
+                continue
             if role != "driver":
                 continue                                     # viewers can't drive
             if kind == "ui":
@@ -521,11 +565,16 @@ async def handler(ws, view_only=False):
                 continue
             last_message_time = time.monotonic()
             last_sticks = data
-            limit = rear.read()["reverse_limit"]
-            last_wheels = limit_reverse(*wheels, limit)
+            if hold == "center" and max(abs(w) for w in wheels) < CENTRED:
+                set_hold(None)                               # sticks let go: drive again
+            if hold:
+                last_wheels = (0.0, 0.0)                     # held: wheels stay off
+            else:
+                limit = rear.read()["reverse_limit"]
+                last_wheels = limit_reverse(*wheels, limit)
             motors.drive(*last_wheels)
             if "pan" in data:
-                motors.camera.set(data["pan"])
+                motors.camera.set(data["pan"])               # the camera may still look around
     finally:
         clients.discard(ws)
         if role == "driver":
@@ -558,6 +607,15 @@ async def watchdog():
             stopped = False
 
 
+def readings_message(readings=None):
+    """The "readings" message: sensors, what the wheels are actually being
+    told, and the spotter-stop state."""
+    return {"type": "readings", **(readings or rear.read()),
+            "left_pct": round(last_wheels[0] * 100),     # what the wheels are
+            "right_pct": round(last_wheels[1] * 100),    # actually being told
+            "hold": hold}
+
+
 async def readings_push():
     """10x a second: send the sensor readings (and wheel power) to every page,
     and add a row to the session log if it's on."""
@@ -565,11 +623,7 @@ async def readings_push():
         await asyncio.sleep(0.1)
         readings = rear.read()
         session_log.write(readings, last_sticks, last_wheels, last_status)
-        websockets.broadcast(clients, json.dumps({
-            "type": "readings", **readings,
-            "left_pct": round(last_wheels[0] * 100),     # what the wheels are
-            "right_pct": round(last_wheels[1] * 100),    # actually being told
-        }))
+        websockets.broadcast(clients, json.dumps(readings_message(readings)))
 
 
 async def status_push():
@@ -612,7 +666,15 @@ async def main():
         await asyncio.Future()       # run until Ctrl+C
 
 
+def stop_on_terminate(signum, frame):
+    """`systemctl stop` / restart (autostart/) sends SIGTERM, not Ctrl+C.
+    Treat it like Ctrl+C, so the `finally:` below still stops the motors:
+    the PWM board would otherwise keep its last speed after we exit."""
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_on_terminate)
     dry_run = "--dry-run" in sys.argv
     motors = FakeMotors() if dry_run else Motors()
     # Rear sensors. The car must be ON THE FLOOR with nothing behind it,

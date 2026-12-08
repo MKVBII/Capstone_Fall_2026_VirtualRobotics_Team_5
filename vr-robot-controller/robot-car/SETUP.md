@@ -17,7 +17,17 @@ thing, not anywhere else.
 robot-car/
 ├── SETUP.md              this guide
 ├── camera_server.py      camera + website (Tests 2-3); run on the Pi
-├── drive_server.py       driving from the headset; run on the Pi
+├── drive_server.py       driving the car from the headset; run on the Pi
+├── robot_server.py       NEW: the same for ANY robot (robots/); being tested
+├── robot_check.py        checks a robot file step by step (PASS / FAIL)
+├── ADD_A_ROBOT.md        how to add your own robot
+├── robots/               one file per robot
+│   ├── base.py           what every robot file must provide
+│   ├── _template.py      copy this for a new robot
+│   ├── osoyoo_car.py     the car (same code as drive_server.py)
+│   └── sim_drone.py      a simulated drone, no hardware
+├── autostart/
+│   └── install.sh        start both programs on every boot (run once)
 ├── hardware/             the car's parts, one file each (each is also a test)
 │   ├── camera_pan.py     front camera servo
 │   ├── rear_sensor.py    the two rear ultrasonic sensors
@@ -26,7 +36,7 @@ robot-car/
 │   ├── motor_test.py     Test 1: spins each wheel briefly
 │   └── README.md         every test command in one table
 └── web/                  the website, sent by camera_server.py
-    ├── pages/            video.html (laptop), drive.html (headset)
+    ├── pages/            video.html (laptop), drive.html (headset), spectator.html (audience)
     ├── css/              how the pages look
     ├── js/               what the pages do (drive.js = the headset page)
     └── lib/three.module.min.js   3D library (Three.js, MIT licence), served
@@ -382,7 +392,79 @@ in the team's test plans; every command is also listed in `tests/README.md`.
 | Driving on the floor | `python3 drive_server.py` (car on the floor at start-up) | Everything together |
 
 Run `camera_server.py` in one SSH window (or tmux pane) and `drive_server.py`
-in another, both from `~/robot-car`.
+in another, both from `~/robot-car`. Once everything works, set them to start
+on boot (next section) so there's nothing to run at a demo.
+
+## Switching between drive_server.py and robot_server.py
+
+`robot_server.py` is the general version of `drive_server.py`: the server part
+is shared, and each robot is one file in `robots/` (see `ADD_A_ROBOT.md`). The
+car's code in `robots/osoyoo_car.py` is the same as in `drive_server.py`, and
+the pages work with either. **`drive_server.py` is kept unchanged as the
+fallback** until `robot_server.py` has passed every test on the car.
+
+Run one or the other, never both (they use the same ports):
+
+| | Old (fallback) | New |
+|---|---|---|
+| No motors | `python3 drive_server.py --dry-run` | `python3 robot_server.py --robot osoyoo_car --dry-run` |
+| On a block | `python3 drive_server.py --no-floor` | `python3 robot_server.py --robot osoyoo_car --no-floor` |
+| On the floor | `python3 drive_server.py` | `python3 robot_server.py --robot osoyoo_car` |
+| On boot | `bash autostart/install.sh` | `bash autostart/install.sh --robot osoyoo_car` |
+
+**To try the new one:** `python3 robot_check.py osoyoo_car` (all PASS), then
+repeat the driving tests above with the right-hand column. Check that:
+
+- driving and reverse limiting feel the same;
+- the rear-sensor alerts and beeps appear as before;
+- the watchdog stops the car when you take the headset off;
+- the spectator page's Stop button holds it;
+- the session log has the same columns.
+
+**To go back:** stop `robot_server.py` (Ctrl+C) and run `drive_server.py` as
+before. If it's on boot, run `bash autostart/install.sh` (without `--robot`).
+Nothing else needs undoing: the new files sit next to the old ones.
+
+**Once it passes everything,** delete `drive_server.py` and use `--robot` everywhere.
+
+Also try `python3 robot_server.py --robot sim_drone`. It's a simulated drone
+(no hardware): A = take off, B = land. The headset, dashboard and spectator
+page adapt to it with no code changes.
+
+## Start everything when the Pi boots
+
+Run this once on the Pi:
+
+```bash
+bash ~/robot-car/autostart/install.sh
+```
+
+From then on, `camera_server.py` and `drive_server.py` start by themselves
+every time the Pi powers on, and restart if they crash. Switch on the Pi, wait
+about 30 seconds, and open the pages. The script prints the exact addresses.
+
+- **Put the car on the floor before switching on.** `drive_server.py`
+  measures the floor when it starts. If you move the car afterwards, re-measure
+  with `sudo systemctl restart robot-drive`. To boot with the car on a block,
+  install with `bash ~/robot-car/autostart/install.sh --drive-flags "--no-floor"`.
+- **The motors are live from boot.** They still only move when someone drives
+  from the headset.
+- **To run a program by hand** (for a test above), stop the boot copies first,
+  because only one program can use the camera:
+  `sudo systemctl stop robot-camera robot-drive`. They come back at the next boot.
+
+| To... | Command |
+|---|---|
+| Check they're running | `systemctl status robot-camera robot-drive` |
+| Watch a program's output live | `journalctl -u robot-drive -f` (or `robot-camera`), Ctrl+C to leave |
+| Restart one (e.g. after copying new code) | `sudo systemctl restart robot-drive` |
+| Stop both until the next boot | `sudo systemctl stop robot-camera robot-drive` |
+| Change drive_server.py's flags | run `install.sh` again with `--drive-flags "..."` |
+| Boot into robot_server.py instead | `bash ~/robot-car/autostart/install.sh --robot osoyoo_car` (checks the robot file first) |
+| Back to drive_server.py | `bash ~/robot-car/autostart/install.sh` (no `--robot`) |
+| Stop starting them on boot | `bash ~/robot-car/autostart/install.sh --remove` |
+
+Stopping `robot-drive` stops the motors first, the same as Ctrl+C.
 
 ## The website
 
@@ -392,14 +474,73 @@ With both programs running, open `http://PI_IP:8000/` (laptop) or
 | Page | What it's for |
 |---|---|
 | `/` Start | Robot status, links to everything, session log (record / download CSV) |
-| `/begin` Drive | Live checks, the controls, how to stop, **Enter mixed reality** |
+| `/begin` Drive | Live checks, the controls, speed (**Slow 40% / Demo 60% / Full 100%**), how to stop, **Enter mixed reality** |
 | `/settings` | Every setting; saved on the Pi (`settings.json`), shared with the headset |
-| `/spectator` | A mirror of the driver's headset (video, alerts, dashboard, help card, settings), scaled to fit the window, for an audience (view-only). Open it as `http://PI_IP:8000/spectator` on a laptop: no certificate warning, readings come from drive_server.py's view-only port 8766 |
+| `/spectator` | A mirror of the driver's headset (video, alerts, dashboard, help card, settings), scaled to fit the window, for an audience (view-only). Open it as `http://PI_IP:8000/spectator` on a laptop: no certificate warning, readings come from drive_server.py's view-only port 8766. The **Robot / Both / Headset** switch at the top adds what the driver actually sees, room included (see below) |
 | `/about` | What the project does, how it works, screenshots |
 | `/video` | Just the video, full window |
+
+### Showing the headset view at a demo
+
+The switch at the top of the spectator page picks what's on screen:
+
+- **Robot:** the car's camera and readings (the original view).
+- **Headset:** exactly what the driver sees, the room through passthrough
+  plus the robot's screen and panels.
+- **Both:** side by side. Drag the bar between them to resize. Double-click
+  it to make them equal.
+
+Keys **1 / 2 / 3** do the same. The Quest browser never gives web pages the
+passthrough picture, so the headset view comes from the Quest's own cast.
+Once connected, the cast keeps running while you're on Robot, so switching
+back is instant.
+
+1. Open the spectator page as **`https://PI_IP:8443/spectator`** on the
+   laptop. Browsers only allow screen sharing and capture cards on https
+   pages. Accept the certificate warning once. If the readings don't connect,
+   the page explains how to accept the readings certificate too.
+   (Plain `http://PI_IP:8000/spectator` also works if you open
+   `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add
+   `http://PI_IP:8000`, enable it and relaunch Chrome.)
+2. Bring the cast in, one of two ways:
+   - **Wi-Fi cast:** in another tab, open `https://www.oculus.com/casting`
+     (Chrome or Edge) and log in with the headset's Meta account. In the
+     headset: Meta button → Quick Controls → Cast → Computer → Next, then
+     allow it in that tab. Back on the spectator page, press **Choose the
+     casting tab**, open the Chrome Tab list and pick it. Leave that tab
+     open. The laptop needs internet for the Meta login, and the cast uses
+     Wi-Fi bandwidth, so check that the car's video still runs smoothly.
+   - **Capture card (wired, no Wi-Fi):** Quest USB-C → DisplayPort →
+     *active* DisplayPort-to-HDMI adapter → USB HDMI capture card → laptop.
+     Press **Use a capture card**. It reconnects by itself when the page
+     reloads. The wired output is the left eye only, at 1080p60, with no sound.
+3. Press **Crop** and drag over the headset picture to trim the casting
+   page's header and buttons. It's remembered in this browser.
+4. Press **Full screen** for the projector. The Robot / Both / Headset
+   switch then floats at the top of the screen whenever the mouse moves,
+   and hides itself after a few seconds.
+
+**The bar along the bottom** of the spectator page is for the audience and
+the spotter. It's there in every view:
+
+- **The driver's controllers, live:** where each thumbstick is and which
+  buttons are held, with what a button just did ("X: Head-look on/off").
+- **What the car is doing, in words:** for example "Reversing and turning
+  left", with chips for power, speed limit, camera angle and any alert.
+- **Stop car** (or the **space bar**): the spotter's emergency stop. The car
+  stops at once and stays stopped, whatever the sticks say. The driver hears
+  two falling tones, feels a long buzz, and sees "Stopped by the spotter".
+  **Release stop** lets them drive again, but only after they let go of both
+  sticks, so the car can't lurch off. The space bar only ever stops.
+  Anyone on the same Wi-Fi with the spectator page open can press it; that's
+  fine, since stopping is the safe direction.
+
+Test the full set-up at the venue before the demo.
 
 In the headset, the buttons under the video are head-look, dashboard,
 re-centre, help and settings: point a controller at one and pull the
 trigger. On the car, X also toggles head-look and A cycles the dashboard
 (change or remove these under Settings → Controls). The robot stops while
-the settings panel is open.
+the settings panel is open. When you enter mixed reality, the controls card
+opens by itself and closes once you start driving (turn this off under
+Settings → Controls → Show controls on entering).

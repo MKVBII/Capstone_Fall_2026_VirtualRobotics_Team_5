@@ -1,5 +1,6 @@
 """
-hardware - the car's parts, one file each, used by drive_server.py.
+hardware - the car's parts, one file each, used by drive_server.py and
+robots/osoyoo_car.py (robot_server.py).
 
     camera_pan.py    the front camera servo (head-look)
     rear_sensor.py   the two rear ultrasonic sensors (obstacles + edges)

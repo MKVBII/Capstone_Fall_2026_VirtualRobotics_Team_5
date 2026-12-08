@@ -70,6 +70,7 @@ let panNow = 0;            // smoothed camera angle being sent, degrees (+ = rig
 let infoMode = 0;          // 0 off, 1 dashboard, 2 strip
 let settingsOpen = false;  // settings panel showing (robot paused)
 let helpOpen = false;      // help card showing
+let autoHelp = null;       // help card opened by itself on entering: {closeAt} (null = not auto)
 let settingsTab = "Display", settingsPage = 0;
 let cardPage = 0;          // which page of reading cards the dashboard shows
 let needsPlacement = false;// put the screen in front of you on the next frame
@@ -199,6 +200,27 @@ function drawControls() {
 }
 drawControls();
 
+/** The begin screen's speed buttons: one tap sets Settings → Speed limit. */
+const SPEEDS = [[40, "Slow"], [60, "Demo"], [100, "Full"]];
+function drawSpeed() {
+  const box = document.getElementById("speed");
+  box.innerHTML = SPEEDS.map(([pct, name]) =>
+    `<button type="button" role="radio" data-pct="${pct}" aria-checked="${settings.speed_limit === pct}">
+       ${name} <span class="pct">${pct}%</span></button>`).join("");
+  const preset = SPEEDS.some(([pct]) => pct === settings.speed_limit);
+  document.getElementById("speed-note").textContent = preset
+    ? "Turning slows down with it. Also in Settings → Controls."
+    : `Set to ${settings.speed_limit}% in Settings. Tap one to change it.`;
+}
+document.getElementById("speed").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  settings.speed_limit = Number(b.dataset.pct);
+  saveSettings(settings);
+  drawSpeed(); redrawPanels(); sendUi();
+});
+drawSpeed();
+
 
 // =============================================================================
 // 3. CONTROLS - sticks and buttons
@@ -269,10 +291,13 @@ function readButtons(session) {
   return held;
 }
 
-// --- Live controls on the help card -----------------------------------------
-// While the help card is open, whatever you press or move lights up on it.
+// --- Live controls (help card + spectator view) -----------------------------
+// Whatever you press or move lights up on the help card, and is sent (up to
+// 10 times a second) to the spectator view's controller drawing.
 let liveInputs = { pressed: new Set(), sticks: {} };
 let liveKey = "";
+let liveDirty = false;     // changed since last sent to the spectator view
+setInterval(() => { if (liveDirty) { liveDirty = false; sendUi(); } }, 100);
 
 /**
  * What's being pressed or moved right now on each controller.
@@ -299,13 +324,13 @@ function readLiveInputs(session) {
   return { pressed, sticks };
 }
 
-/** Every frame while the help card is open: redraw it if anything changed. */
+/** Every frame: note what changed; redraw the help card if it's open. */
 function updateLiveInputs(session) {
   liveInputs = readLiveInputs(session);
   const round = (v) => Math.round(v * 10);   // ignore tiny stick wobble
   const key = [...liveInputs.pressed].sort().join() + "|" +
     Object.entries(liveInputs.sticks).map(([h, [x, y]]) => h + round(x) + "," + round(y)).join();
-  if (key !== liveKey) { liveKey = key; redrawPanels(); sendUi(); }
+  if (key !== liveKey) { liveKey = key; liveDirty = true; if (helpOpen) redrawPanels(); }
 }
 
 /** Do one headset action (from a shortcut button or the quick-button bar). */
@@ -313,7 +338,7 @@ function runAction(action) {
   if (action === "headlook") { headLook = !headLook; wantHeadLookRef = true; }
   else if (action === "dashboard") { infoMode = (infoMode + 1) % 3; }
   else if (action === "recenter") { needsPlacement = true; }
-  else if (action === "help") { helpOpen = !helpOpen; if (helpOpen) settingsOpen = false; }
+  else if (action === "help") { helpOpen = !helpOpen; autoHelp = null; if (helpOpen) settingsOpen = false; }
   else if (action === "settings") { settingsOpen = !settingsOpen; if (settingsOpen) helpOpen = false; settingsPage = 0; }
   layout(); redrawPanels(); sendUi();
 }
@@ -502,7 +527,7 @@ function drawInfo() {
     const big = bigReading((link.robot && link.robot.sensors) || [], values, alert, settings.units);
     const items = [];
     if (big) items.push({ label: big.label[0] + big.label.slice(1).toLowerCase(), value: big.text, level: big.level });
-    items.push({ label: "Reverse", value: limit.text, level: limit.level });
+    if (!limit.none) items.push({ label: limit.short, value: limit.text, level: limit.level });
     items.push(...cards.filter(c => ["video", "link", "power"].includes(c.id)));
     drawStrip(strip.ctx, items, p, ts);
     strip.texture.needsUpdate = true;
@@ -526,8 +551,8 @@ function sendUi() {
     settings_open: settingsOpen, help_open: helpOpen, settings_tab: settingsTab,
     settings_page: settingsPage, card_page: cardPage, video_fps: videoFps,
     video_live: videoLive(), link_ms: link.linkMs, pan: Math.round(panNow),
-    pressed: helpOpen ? [...liveInputs.pressed] : [],
-    sticks: helpOpen ? Object.fromEntries(Object.entries(liveInputs.sticks).map(([h, [x, y]]) => [h, [r2(x), r2(y)]])) : {},
+    pressed: [...liveInputs.pressed], speed_limit: settings.speed_limit,
+    sticks: Object.fromEntries(Object.entries(liveInputs.sticks).map(([h, [x, y]]) => [h, [r2(x), r2(y)]])),
   };
   const text = JSON.stringify(ui), now = performance.now();
   if (text === lastUiText && now - lastUiAt < 1000) return;
@@ -644,7 +669,7 @@ function settingsClick(id) {
   if (["screen_distance", "screen_drop"].includes(key)) needsPlacement = true;
   applyScheme(settings);
   saveSettings(settings);
-  layout(); redrawPanels(); drawInfo(); drawControls();
+  layout(); redrawPanels(); drawInfo(); drawControls(); drawSpeed();
 }
 
 
@@ -679,11 +704,13 @@ function buzz(session, ms) {
  * unless Settings says "always":
  *   slow  -> beeps that speed up       stop -> continuous tone + buzz
  *   edge  -> low double beep + buzz
- * One-off blips when a sensor stops answering or the connection drops.
+ * One-off blips when a sensor stops answering, the connection drops, or a
+ * spotter stops the car (two falling tones + a long buzz).
  */
 function alertSounds(session, time, alert) {
-  const key = alert.level + ":" + alert.sensor;
+  const key = alert.level + ":" + alert.sensor + ":" + (alert.id || "");
   if (key !== lastLevelKey) {
+    if (alert.id === "hold") { beep(520, 160); beep(390, 260, 200); buzz(session, 400); }   // spotter stop
     if (alert.level === "off") beep(660, 120);                     // sensor not answering
     if (alert.text.startsWith("Connection lost")) beep(330, 220);
     lastLevelKey = key;
@@ -712,7 +739,12 @@ renderer.setAnimationLoop((time, frame) => {
   updatePan(pose);
   if (headLook && pose) placeScreen(pose, 0.08);   // screen glides after you
   updatePointers();
-  if (helpOpen && frame) updateLiveInputs(frame.session);
+  if (frame) updateLiveInputs(frame.session);
+  // Help card opened by itself on entering: close it 1.5 s after driving starts.
+  if (autoHelp && helpOpen) {
+    if (!autoHelp.closeAt && Math.max(Math.abs(lastSticks.ly), Math.abs(lastSticks.rx)) > 0.2) autoHelp.closeAt = time + 1500;
+    if (autoHelp.closeAt && time > autoHelp.closeAt) { helpOpen = false; autoHelp = null; layout(); redrawPanels(); sendUi(); }
+  }
 
   // Status tags under the screen.
   const p = pal(), live = videoLive(), alert = currentAlert();
@@ -784,13 +816,15 @@ async function enter() {
     const session = await navigator.xr.requestSession("immersive-ar");
     session.addEventListener("squeeze", () => { needsPlacement = true; });
     session.addEventListener("end", () => {
-      headLook = false; panNow = 0; settingsOpen = false; helpOpen = false;
+      headLook = false; panNow = 0; settingsOpen = false; helpOpen = false; autoHelp = null;
+      liveInputs = { pressed: new Set(), sticks: {} }; liveKey = "";
       link.send({ lx: 0, ly: 0, rx: 0, ry: 0, pan: 0 });   // leaving = stop the robot
       layout();
       btn.disabled = false; btn.textContent = "Enter mixed reality";
     });
     await renderer.xr.setSession(session);
     needsPlacement = true; linkWasOpen = link.open;
+    if (settings.help_on_enter) { helpOpen = true; autoHelp = { closeAt: 0 }; }   // controls, until you drive
     layout(); redrawPanels(); drawInfo();
     btn.disabled = true; btn.textContent = "In mixed reality";
   } catch (e) {

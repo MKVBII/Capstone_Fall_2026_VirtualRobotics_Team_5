@@ -166,20 +166,23 @@ export function drawDashboard(ctx, d, pal) {
   }
   const x1 = W - 40, rw = x1 - x0;
 
-  // Top right: how much reverse is allowed.
-  ctx.textAlign = "left";
-  font(ctx, 600, 32, ts); ctx.fillStyle = pal.muted; ctx.fillText("Reverse allowed", x0, 62);
-  ctx.textAlign = "right"; font(ctx, 800, 40, ts);
-  ctx.fillStyle = levelColor(pal, d.limit.level); ctx.fillText(d.limit.text, x1, 62);
-  roundRect(ctx, x0, 96, rw, 22, 11, pal.track);
-  if (d.limit.value > 0) roundRect(ctx, x0, 96, Math.max(22, rw * d.limit.value), 22, 11, levelColor(pal, d.limit.level));
+  // Top right: how much motion is allowed (reverse for the car). Robots that
+  // report no limit get no gauge, and the cards move up.
+  if (!d.limit.none) {
+    ctx.textAlign = "left";
+    font(ctx, 600, 32, ts); ctx.fillStyle = pal.muted; ctx.fillText(d.limit.label || "Reverse allowed", x0, 62);
+    ctx.textAlign = "right"; font(ctx, 800, 40, ts);
+    ctx.fillStyle = levelColor(pal, d.limit.level); ctx.fillText(d.limit.text, x1, 62);
+    roundRect(ctx, x0, 96, rw, 22, 11, pal.track);
+    if (d.limit.value > 0) roundRect(ctx, x0, 96, Math.max(22, rw * d.limit.value), 22, 11, levelColor(pal, d.limit.level));
+  }
 
   // The reading cards: 3 x 2 per page, or 4 x 3 smaller ones.
   const shrink = d.overflow === "shrink";
   const cols = shrink ? 4 : 3, rows = shrink ? 3 : 2, per = cols * rows, gap = 16;
   const pages = Math.max(1, Math.ceil(d.cards.length / per));
   const page = Math.min(d.page || 0, pages - 1);
-  const top = 146, bottom = pages > 1 ? H - 78 : H - 32;
+  const top = d.limit.none ? 40 : 146, bottom = pages > 1 ? H - 78 : H - 32;
   const cw = (rw - gap * (cols - 1)) / cols, ch = (bottom - top - gap * (rows - 1)) / rows;
   d.cards.slice(page * per, page * per + per).forEach((c, i) => {
     const cx = x0 + (i % cols) * (cw + gap), cy = top + Math.floor(i / cols) * (ch + gap);

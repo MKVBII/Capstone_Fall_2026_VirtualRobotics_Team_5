@@ -1,5 +1,6 @@
 /*
-  link.js - the WebSocket connection from a page to drive_server.py.
+  link.js - the WebSocket connection from a page to drive_server.py (or
+            robot_server.py, its general-purpose replacement: same messages).
 
   Used by:  drive.js (as a "driver": sends the sticks), and the start
             screen and spectator view (as "viewers": only receive).
